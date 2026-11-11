@@ -3,7 +3,7 @@ PYTHON := $(VENV)/bin/python
 PIP := $(VENV)/bin/pip
 UVICORN := $(VENV)/bin/uvicorn
 
-.PHONY: install run dev shell migrate migration
+.PHONY: install run dev shell migrate migration test
 
 install:
 	python3 -m venv $(VENV)
@@ -23,3 +23,8 @@ migrate:
 
 migration:
 	$(VENV)/bin/alembic revision --autogenerate -m "$(name)"
+
+# Needs a Postgres on :55433 — see tests/conftest.py.
+test:
+	$(PIP) install -q -r requirements-dev.txt
+	$(PYTHON) -m pytest -q

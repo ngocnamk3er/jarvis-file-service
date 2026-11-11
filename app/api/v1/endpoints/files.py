@@ -4,7 +4,6 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, Upl
 
 from app.api.deps import verify_internal_key
 from app.db import repository
-from app.queue import publisher
 from app.schemas.files import (
     RerankRequest,
     RerankResult,
@@ -50,11 +49,12 @@ async def upload_file(
         node = await repository.create_file(user_id, parent_path, file.filename, content, file.content_type)
     except ValueError as e:
         raise HTTPException(status_code=409, detail=str(e))
-    # Returns immediately ("pending") — jarvis-ocr-worker picks this up off
-    # RabbitMQ (see app/queue/) and does extraction/chunking/embedding/
-    # indexing out of process, reporting its progress back onto this same
-    # row's indexing_status.
-    await asyncio.to_thread(publisher.publish_ingest_task, node["id"])
+    # Returns immediately ("pending"). The ingest message is already queued:
+    # create_file wrote it to the outbox in the same transaction that made the
+    # file visible, and app/saga/outbox.py's relay publishes it to RabbitMQ.
+    # jarvis-ocr-worker picks it up from there and does extraction/chunking/
+    # embedding/indexing out of process, reporting its progress back onto this
+    # same row's indexing_status.
     return node
 
 
@@ -122,15 +122,12 @@ async def reindex(user_id: str | None = None):
     """Re-run the ingest pipeline (extract → chunk → embed → index) over
     existing files — for after an embedding-model change or to recover
     failed rows. Internal/admin only. Fire-and-forget: each file is reset
-    to "pending" and a fresh message published for jarvis-ocr-worker to
-    pick up, same as a brand new upload — this returns as soon as every
-    message is queued, not once they're all processed. Omit user_id to
-    reindex everyone's."""
-    ids = await repository.list_file_ids(user_id)
-    for node_id in ids:
-        await repository.reset_for_reindex(node_id)
-        await asyncio.to_thread(publisher.publish_ingest_task, node_id)
-    return {"reindexed": len(ids)}
+    to "pending" and its message queued through the outbox in the same
+    transaction (see repository.reindex_files), for jarvis-ocr-worker to
+    pick up exactly like a brand new upload. This returns as soon as
+    everything is queued, not once it is processed. Omit user_id to reindex
+    everyone's."""
+    return {"reindexed": await repository.reindex_files(user_id)}
 
 
 @router.post("/search/vector", response_model=list[VectorSearchResult])

@@ -18,6 +18,12 @@ async def close_db() -> None:
         await engine.dispose()
 
 
+def get_engine() -> AsyncEngine:
+    if engine is None:
+        raise RuntimeError("Database not initialised")
+    return engine
+
+
 def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
     if async_session is None:
         raise RuntimeError("Database not initialised")

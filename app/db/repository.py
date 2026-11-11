@@ -2,12 +2,15 @@ import asyncio
 import logging
 from uuid import uuid4
 
-from sqlalchemy import select, delete, or_, update, func
+from sqlalchemy import select, delete, or_, update, func, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.connection import get_sessionmaker
-from app.db.models import FileNode
+from app.db.models import FileNode, Outbox
+from app.queue import topology
 from app.storage import minio_client
 
 logger = logging.getLogger(__name__)
@@ -29,6 +32,15 @@ def _node_dict(n: FileNode) -> dict:
         "created_at": n.created_at,
         "updated_at": n.updated_at,
     }
+
+
+def _visible():
+    """Rows a user can see, open, search or rename. `creating` and `deleting`
+    rows are saga bookkeeping (see create_file / delete_node): present so a
+    crash leaves something recovery can act on, invisible to everything else.
+    The one query that must still see them is _check_name_free — a name that
+    is reserved by an upload in progress is taken."""
+    return FileNode.lifecycle == "ready"
 
 
 def _split_path(path: str) -> list[str]:
@@ -55,6 +67,7 @@ async def _resolve_folder(session: AsyncSession, user_id: str, path: str) -> Fil
                 FileNode.parent_id == parent_id,
                 FileNode.name == part,
                 FileNode.type == "folder",
+                _visible(),
             )
         )
         node = result.scalar_one_or_none()
@@ -82,6 +95,7 @@ async def _resolve_node(session: AsyncSession, user_id: str, path: str) -> FileN
             FileNode.user_id == user_id,
             FileNode.parent_id == parent_id,
             FileNode.name == last,
+            _visible(),
         )
     )
     return result.scalar_one_or_none()
@@ -128,57 +142,141 @@ async def list_children(user_id: str, path: str) -> list[dict]:
         parent_id = await _resolve_parent_or_raise(session, user_id, path)
         result = await session.execute(
             select(FileNode)
-            .where(FileNode.user_id == user_id, FileNode.parent_id == parent_id)
+            .where(FileNode.user_id == user_id, FileNode.parent_id == parent_id, _visible())
             .order_by(FileNode.type.desc(), FileNode.name)  # folders first, then alphabetical
         )
         return [_node_dict(n) for n in result.scalars()]
 
 
+async def _enqueue_ingest(session: AsyncSession, file_id: str) -> None:
+    """Queue one ingest message, inside the caller's transaction. A second
+    request for the same file while the first is still unsent collapses into
+    it (the unique index on unsent dedupe keys), so a retry or the recovery
+    sweep never piles up copies."""
+    await session.execute(
+        pg_insert(Outbox)
+        .values(queue=topology.INGEST_QUEUE, payload={"file_id": file_id}, dedupe_key=f"ingest:{file_id}")
+        .on_conflict_do_nothing(index_elements=["dedupe_key"], index_where=text("sent_at IS NULL"))
+    )
+
+
 async def create_file(
     user_id: str, parent_path: str, name: str, content: bytes, mime_type: str | None
 ) -> dict:
+    """Upload, as a saga whose state lives in the database.
+
+    MinIO and Postgres cannot share a transaction, so "the file exists" is two
+    writes that can fail between each other. The order below is what makes
+    every failure recoverable — the row exists before the first thing that
+    needs cleaning up does:
+
+      1. reserve   INSERT the row as `creating`           (Postgres, committed)
+      2. store     put_object                             (MinIO)
+      3. publish   `ready` + outbox row, ONE transaction  (Postgres)
+
+    Any failure in 2 or 3 — an exception here, or the process dying outright —
+    leaves a `creating` row, which is all recovery needs: app/saga/
+    reconciler.py rolls it back (deletes the blob, then the row) once it is
+    stale. A blob can therefore never exist without a row pointing at it,
+    which the old order (blob first, row second) could not promise.
+
+    Rolled back rather than forward on purpose: a client that saw an error will
+    retry the upload, and a retry should not meet its own half-finished
+    ghost as "already exists".
+    """
+    node_id = str(uuid4())
+    object_key = f"{user_id}/{node_id}"
+
+    # 1. reserve — also claims the name, so a concurrent upload of the same
+    # name fails here, before it writes a byte.
     async with get_sessionmaker()() as session:
         parent_id = await _resolve_parent_or_raise(session, user_id, parent_path)
         await _check_name_free(session, user_id, parent_id, name)
-
-        node_id = str(uuid4())
-        object_key = f"{user_id}/{node_id}"
-        # Blocking SDK call — off the event loop (see minio_client's docstring).
-        await asyncio.to_thread(minio_client.put_object, object_key, content, mime_type, name)
-
-        node = FileNode(
-            id=node_id,
-            user_id=user_id,
-            parent_id=parent_id,
-            name=name,
-            type="file",
-            mime_type=mime_type,
-            size_bytes=len(content),
-            minio_object_key=object_key,
+        session.add(
+            FileNode(
+                id=node_id, user_id=user_id, parent_id=parent_id, name=name, type="file",
+                mime_type=mime_type, size_bytes=len(content), minio_object_key=object_key,
+                lifecycle="creating",
+            )
         )
-        session.add(node)
         try:
             await session.commit()
-        except Exception:
-            # Saga compensation: undo the MinIO write this function already
-            # made. Without it, a commit failure here (a dropped connection,
-            # a constraint violation — _check_name_free already ruled out
-            # the expected one) leaves the blob sitting in MinIO with
-            # nothing in Postgres ever pointing to it — an orphan no code
-            # path revisits, since nothing references its key again.
-            try:
-                await asyncio.to_thread(minio_client.delete_object, object_key)
-            except Exception:
-                # The compensation itself failing is a second, independent
-                # problem — log it rather than let it mask the commit error
-                # that's actually being raised below.
-                logger.warning(
-                    "Saga compensation failed: could not delete orphaned MinIO object %s "
-                    "after a Postgres commit failure", object_key, exc_info=True,
-                )
-            raise
-        await session.refresh(node)
+        except IntegrityError as e:  # lost a race for the name
+            raise ValueError(f"'{name}' already exists in that folder") from e
+
+    # 2. store. Blocking SDK call — off the event loop (see minio_client's docstring).
+    try:
+        await asyncio.to_thread(minio_client.put_object, object_key, content, mime_type, name)
+    except Exception:
+        await _abort_create(node_id)
+        raise
+
+    # 3. publish: the row becomes visible and its ingest message is queued in
+    # the same commit — there is no state where one exists without the other.
+    try:
+        committed = await _finish_create(node_id)
+    except Exception:
+        await _abort_create(node_id)
+        raise
+    if not committed:
+        # Recovery judged this upload abandoned and removed its row while the
+        # bytes were still on their way. The blob is ours to remove.
+        await _abort_create(node_id, object_key=object_key)
+        raise RuntimeError("Upload took too long and was cancelled; please try again")
+
+    async with get_sessionmaker()() as session:
+        node = (await session.execute(select(FileNode).where(FileNode.id == node_id))).scalar_one()
         return _node_dict(node)
+
+
+async def _finish_create(node_id: str) -> bool:
+    """creating -> ready, plus the ingest message, in one transaction. False if
+    the row was no longer `creating` (already finished, or rolled back by
+    recovery) — nothing is changed in that case."""
+    async with get_sessionmaker()() as session:
+        result = await session.execute(
+            update(FileNode)
+            .where(FileNode.id == node_id, FileNode.lifecycle == "creating")
+            .values(lifecycle="ready", lifecycle_updated_at=func.now())
+        )
+        if result.rowcount == 0:
+            await session.rollback()
+            return False
+        await _enqueue_ingest(session, node_id)
+        await session.commit()
+        return True
+
+
+async def _abort_create(node_id: str, object_key: str | None = None) -> None:
+    """Compensation for a failed upload: record the intent to undo it, then
+    undo it.
+
+    The intent is recorded first (`creating` -> `deleting`) because the undo
+    itself can fail — MinIO down, the process killed halfway — and a row
+    marked `deleting` is something the recovery sweep resumes, where a row
+    still marked `creating` would only ever be judged by its age. Never
+    raises: the caller is already propagating the original error, and a
+    failing cleanup must not replace it. Whatever could not be cleaned now is
+    left for the sweep.
+    """
+    try:
+        async with get_sessionmaker()() as session:
+            await session.execute(
+                update(FileNode)
+                .where(FileNode.id == node_id, FileNode.lifecycle == "creating")
+                .values(lifecycle="deleting", lifecycle_updated_at=func.now())
+            )
+            await session.commit()
+        await finish_delete(node_id)
+    except Exception:
+        logger.warning(
+            "Could not roll back upload %s now; recovery will finish it", node_id, exc_info=True
+        )
+    if object_key is not None:
+        try:
+            await asyncio.to_thread(minio_client.delete_object, object_key)
+        except Exception:
+            logger.warning("Could not remove orphaned object %s", object_key, exc_info=True)
 
 
 async def get_content_ref(user_id: str, node_id: str) -> dict | None:
@@ -188,7 +286,9 @@ async def get_content_ref(user_id: str, node_id: str) -> dict | None:
     the node before handing back the MinIO object key to read."""
     async with get_sessionmaker()() as session:
         result = await session.execute(
-            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id, FileNode.type == "file")
+            select(FileNode).where(
+                FileNode.id == node_id, FileNode.user_id == user_id, FileNode.type == "file", _visible()
+            )
         )
         node = result.scalar_one_or_none()
         if node is None:
@@ -215,7 +315,7 @@ async def get_display_path(node_id: str) -> str:
 async def get_node(user_id: str, node_id: str) -> dict | None:
     async with get_sessionmaker()() as session:
         result = await session.execute(
-            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id)
+            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id, _visible())
         )
         node = result.scalar_one_or_none()
         if node is None:
@@ -240,7 +340,7 @@ async def resolve_path(user_id: str, path: str) -> dict | None:
 async def rename_or_move(user_id: str, node_id: str, name: str | None, parent_path: str | None) -> dict:
     async with get_sessionmaker()() as session:
         result = await session.execute(
-            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id)
+            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id, _visible())
         )
         node = result.scalar_one_or_none()
         if node is None:
@@ -276,41 +376,50 @@ async def _collect_descendants(session: AsyncSession, node_id: str) -> list[File
 
 
 async def delete_node(user_id: str, node_id: str) -> None:
-    """Qdrant and MinIO are cleaned up *before* the Postgres row is touched,
-    not after — the reverse of the obvious order, and deliberately so.
+    """Delete, as a saga that only ever moves forward.
 
-    The old order deleted the Postgres row first: if the MinIO or Qdrant
-    cleanup that followed then failed partway (nothing here was wrapped in a
-    try/except, so one failing key aborted the rest), the file had already
-    vanished from the tree while its chunks stayed fully intact and
-    searchable in Qdrant — a citation pointing at a file_id Postgres no
-    longer had any record of. Silent, and nothing would ever revisit it to
-    clean it up or even notice.
+      1. mark      `deleting` on the node and everything under it   (committed)
+      2. index     remove its points from Qdrant
+      3. blobs     remove its objects from MinIO
+      4. row       delete the Postgres row (cascades to descendants)
 
-    Doing the destructive-but-reversible steps first means a failure there
-    leaves the Postgres row exactly as it was — the file is still in the
-    tree, visibly undeleted, and the caller can just retry. Both cleanup
-    calls are idempotent (MinIO: deleting an already-gone key is a no-op,
-    verified live; Qdrant: a filter-delete matching zero points is a no-op
-    too), so retrying after a partial failure is always safe — nothing here
-    needs an explicit saga-style compensating action, because nothing
-    partially done ever needs to be undone, only finished.
+    Step 1 is the saga's state. From the moment it commits the files are gone
+    as far as any user or search is concerned, and the remaining steps are
+    cleanup that is allowed to take a while and to be retried: each is
+    idempotent (removing something already gone is a no-op), so a failure or a
+    crash anywhere in 2-4 is finished by finish_delete() — called again from
+    the recovery sweep — rather than undone. Nothing here has to be
+    compensated, because nothing is ever half-done in a way that cannot be
+    finished.
     """
     async with get_sessionmaker()() as session:
         result = await session.execute(
-            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id)
+            select(FileNode).where(FileNode.id == node_id, FileNode.user_id == user_id, _visible())
         )
         node = result.scalar_one_or_none()
         if node is None:
             return
+        ids = [node.id] + [d.id for d in await _collect_descendants(session, node_id)]
+        await session.execute(
+            update(FileNode)
+            .where(FileNode.id.in_(ids))
+            .values(lifecycle="deleting", lifecycle_updated_at=func.now())
+        )
+        await session.commit()
 
-        descendants = await _collect_descendants(session, node_id)
-        object_keys = [d.minio_object_key for d in descendants if d.minio_object_key]
-        file_ids = [d.id for d in descendants if d.type == "file"]
-        if node.minio_object_key:
-            object_keys.append(node.minio_object_key)
-        if node.type == "file":
-            file_ids.append(node.id)
+    await finish_delete(node_id)
+
+
+async def finish_delete(node_id: str) -> None:
+    """Steps 2-4 of delete_node for a node already marked `deleting`.
+    Idempotent, and safe to call on a node that is already gone."""
+    async with get_sessionmaker()() as session:
+        root = (await session.execute(select(FileNode).where(FileNode.id == node_id))).scalar_one_or_none()
+        if root is None:
+            return
+        nodes = [root] + await _collect_descendants(session, node_id)
+        object_keys = [n.minio_object_key for n in nodes if n.minio_object_key]
+        file_ids = [n.id for n in nodes if n.type == "file"]
 
     if settings.EMBEDDING_API_KEY:
         # Local import: keeps a hard Qdrant dependency out of this function
@@ -348,6 +457,7 @@ async def search_grep(user_id: str, query: str, path: str = "/", limit: int = 50
         stmt = select(FileNode).where(
             FileNode.user_id == user_id,
             FileNode.type == "file",
+            _visible(),
             or_(FileNode.name.ilike(f"%{query}%"), FileNode.extracted_text.ilike(f"%{query}%")),
         )
         if scope_ids is not None:
@@ -366,17 +476,6 @@ async def search_grep(user_id: str, query: str, path: str = "/", limit: int = 50
     return out
 
 
-async def list_file_ids(user_id: str | None = None) -> list[str]:
-    """Every file-type node's id — for POST /files/reindex (re-run the ingest
-    pipeline over existing files, e.g. after switching embedding models)."""
-    async with get_sessionmaker()() as session:
-        stmt = select(FileNode.id).where(FileNode.type == "file")
-        if user_id is not None:
-            stmt = stmt.where(FileNode.user_id == user_id)
-        result = await session.execute(stmt)
-        return [row[0] for row in result]
-
-
 async def set_indexing_status(node_id: str, status: str) -> None:
     async with get_sessionmaker()() as session:
         await session.execute(
@@ -393,22 +492,36 @@ async def set_extracted_text(node_id: str, text: str) -> None:
         await session.commit()
 
 
-async def reset_for_reindex(node_id: str) -> None:
-    """Puts a file back at the front of the pipeline — POST /files/reindex
-    publishes a fresh message for it right after this, same as a brand new
-    upload. Clears the previous run's error/attempt state so a row that
-    failed last time doesn't start its new attempts already at the DLQ
-    threshold."""
+async def reindex_files(user_id: str | None = None, batch_size: int = 200) -> int:
+    """Puts files back at the front of the pipeline — POST /files/reindex, for
+    after an embedding-model change or to recover failed rows. Each file is
+    reset to `pending` and its ingest message queued through the outbox in the
+    same transaction, so a file is never left reset with no message to run it.
+    Clears the previous run's error/attempt state so a row that failed last
+    time doesn't start its new attempts already at the DLQ threshold. Returns
+    how many files were queued.
+    """
     async with get_sessionmaker()() as session:
-        await session.execute(
-            update(FileNode)
-            .where(FileNode.id == node_id)
-            .values(
-                indexing_status="pending",
-                attempt_count=0,
-                error_stage=None,
-                error_message=None,
-                stage_started_at=func.now(),
+        stmt = select(FileNode.id).where(FileNode.type == "file", _visible())
+        if user_id is not None:
+            stmt = stmt.where(FileNode.user_id == user_id)
+        ids = [row[0] for row in await session.execute(stmt)]
+
+    for i in range(0, len(ids), batch_size):
+        batch = ids[i : i + batch_size]
+        async with get_sessionmaker()() as session:
+            await session.execute(
+                update(FileNode)
+                .where(FileNode.id.in_(batch), _visible())
+                .values(
+                    indexing_status="pending",
+                    attempt_count=0,
+                    error_stage=None,
+                    error_message=None,
+                    stage_started_at=func.now(),
+                )
             )
-        )
-        await session.commit()
+            for file_id in batch:
+                await _enqueue_ingest(session, file_id)
+            await session.commit()
+    return len(ids)

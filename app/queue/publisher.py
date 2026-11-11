@@ -1,11 +1,14 @@
-"""Publishes an ingestion task for one newly-uploaded (or reindexed) file.
+"""Publishes messages for the ingestion pipeline.
+
+Callers do not publish directly any more: a message that matters is written to
+the `outbox` table in the same transaction as the change that needs it, and
+app/saga/outbox.py's relay calls publish_messages() with whatever is unsent.
+See that module for why.
 
 A new connection per call, not a shared one — called via asyncio.to_thread()
-from an async endpoint, which runs this in a thread-pool thread, and pika's
-BlockingConnection isn't safe to share across threads. Connecting per
-publish sidesteps that entirely for what's an infrequent, cheap operation
-(one publish per upload), same tradeoff minio_client makes for its own
-blocking SDK calls.
+from async code, which runs this in a thread-pool thread, and pika's
+BlockingConnection isn't safe to share across threads. One call publishes a
+whole batch over one connection.
 """
 
 import json
@@ -16,7 +19,18 @@ from app.core.config import settings
 from app.queue import topology
 
 
-def publish_ingest_task(file_id: str) -> None:
+def publish_messages(messages: list[tuple[str, dict]]) -> None:
+    """Publish (queue, payload) pairs, returning only once the broker has
+    confirmed every one of them.
+
+    Publisher confirms are the point: without them `basic_publish` returns as
+    soon as the bytes are handed to the socket, so a message the broker
+    refused or never routed would be reported as sent, and the outbox would
+    mark it done. With confirms a refusal raises here, and the row stays
+    unsent for the next attempt.
+    """
+    if not messages:
+        return
     credentials = pika.PlainCredentials(settings.RABBITMQ_USER, settings.RABBITMQ_PASSWORD)
     connection = pika.BlockingConnection(
         pika.ConnectionParameters(
@@ -26,11 +40,14 @@ def publish_ingest_task(file_id: str) -> None:
     try:
         channel = connection.channel()
         topology.declare_topology(channel)
-        channel.basic_publish(
-            exchange="",
-            routing_key=topology.INGEST_QUEUE,
-            body=json.dumps({"file_id": file_id}),
-            properties=pika.BasicProperties(delivery_mode=2, content_type="application/json"),
-        )
+        channel.confirm_delivery()
+        for queue, payload in messages:
+            channel.basic_publish(
+                exchange="",
+                routing_key=queue,
+                body=json.dumps(payload),
+                properties=pika.BasicProperties(delivery_mode=2, content_type="application/json"),
+                mandatory=True,
+            )
     finally:
         connection.close()

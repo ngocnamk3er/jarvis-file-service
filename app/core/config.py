@@ -92,6 +92,24 @@ class Settings(BaseSettings):
     RABBITMQ_USER: str = "jarvis"
     RABBITMQ_PASSWORD: str = ""
 
+    # The saga machinery (app/saga/): an outbox relay that publishes queued
+    # messages, and a recovery sweep that finishes or undoes interrupted
+    # uploads/deletes. False runs the service without either — only useful for
+    # a one-off script that must not touch the broker.
+    SAGA_BACKGROUND_ENABLED: bool = True
+    # How often the relay looks for unsent outbox rows.
+    OUTBOX_POLL_SECONDS: float = 2.0
+    # How often the recovery sweep runs.
+    RECONCILE_INTERVAL_SECONDS: float = 60.0
+    # A `creating`/`deleting` row older than this is an interrupted operation,
+    # not one still in flight. Generous on purpose: an upload is held in memory
+    # and written in one call, so a healthy one finishes in seconds, and a
+    # sweep that fires too early would undo an upload that was about to commit.
+    SAGA_STALE_SECONDS: int = 600
+    # A `ready` file still `pending` after this long never reached a worker
+    # (its message was lost); the sweep queues the ingest again.
+    PENDING_REQUEUE_SECONDS: int = 900
+
     class Config:
         env_file = ".env"
         case_sensitive = True

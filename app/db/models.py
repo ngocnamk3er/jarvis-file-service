@@ -1,5 +1,8 @@
 from datetime import datetime
-from sqlalchemy import Text, DateTime, ForeignKey, BigInteger, Integer, func, UniqueConstraint, CheckConstraint
+from sqlalchemy import (
+    Text, DateTime, ForeignKey, BigInteger, Integer, Index, func, text, UniqueConstraint, CheckConstraint,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -54,6 +57,16 @@ class FileNode(Base):
     # Set every time indexing_status changes — a row whose stage hasn't
     # moved in an implausibly long time is a stuck job, not a slow one.
     stage_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Where this row is in its create/delete saga — see app/db/repository.py
+    # (create_file, delete_node) and app/saga/. `creating` and `deleting` are
+    # never shown to a user and never searched; they exist so that a crash in
+    # the middle of either operation leaves a row that recovery can find.
+    lifecycle: Mapped[str] = mapped_column(Text, nullable=False, server_default="ready")
+    # Set every time `lifecycle` changes: a row that has been `creating` or
+    # `deleting` for far longer than an operation takes is an interrupted one.
+    lifecycle_updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -74,5 +87,47 @@ class FileNode(Base):
             "indexing_status IN ('pending','extracting','chunking','embedding','indexing',"
             "'done','failed','skipped')",
             name="ck_file_nodes_indexing_status",
+        ),
+        CheckConstraint(
+            "lifecycle IN ('creating','ready','deleting')", name="ck_file_nodes_lifecycle"
+        ),
+        Index(
+            "ix_file_nodes_lifecycle_unsettled", "lifecycle_updated_at",
+            postgresql_where=text("lifecycle <> 'ready'"),
+        ),
+    )
+
+
+class Outbox(Base):
+    """Messages waiting to be published, written in the same transaction as
+    the state change that requires them (transactional outbox).
+
+    Publishing straight after a commit has a hole: if the broker is down at
+    that moment, or the process dies between the two, the row is committed
+    and the message never exists — a file stuck `pending` forever. Writing the
+    message into the database with the change closes it: either both are
+    committed or neither, and app/saga/outbox.py's relay publishes what is
+    still unsent, at least once.
+    """
+
+    __tablename__ = "outbox"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    queue: Mapped[str] = mapped_column(Text, nullable=False)
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # At most one *unsent* message per key (see the unique index below).
+    dedupe_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        Index("ix_outbox_unsent", "id", postgresql_where=text("sent_at IS NULL")),
+        Index(
+            "ux_outbox_dedupe_unsent", "dedupe_key", unique=True,
+            postgresql_where=text("sent_at IS NULL"),
         ),
     )
