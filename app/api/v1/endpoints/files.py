@@ -77,7 +77,7 @@ async def get_node_content(node_id: str, user_id: str):
     return Response(
         content=content,
         media_type=ref["mime_type"] or "application/octet-stream",
-        headers={"Content-Disposition": f'inline; filename="{ref["name"]}"'},
+        headers={"Content-Disposition": minio_client.content_disposition(ref["name"])},
     )
 
 

@@ -3,6 +3,8 @@ app/db/repository.py for the asyncio.to_thread() calls that keep these off
 the event loop."""
 
 from io import BytesIO
+from urllib.parse import quote
+
 from minio import Minio
 
 from app.core.config import settings
@@ -25,6 +27,15 @@ def _get_client() -> Minio:
     return _client
 
 
+def content_disposition(filename: str) -> str:
+    """`inline` with the file's name in both forms: an ASCII stand-in, and the real name percent-encoded (RFC 6266 /
+    RFC 5987 `filename*`). The whole header stays ASCII, as it has to: a raw "Kế toán.pdf" cannot be sent as an HTTP
+    header at all, and in put_object's metadata it broke MinIO's request signature (SignatureDoesNotMatch), so no
+    file with a non-ASCII name could be uploaded."""
+    ascii_name = filename.encode("ascii", "replace").decode().replace("?", "_").replace('"', "_").replace("\\", "_")
+    return f"inline; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(filename, safe='')}"
+
+
 def put_object(object_key: str, content: bytes, content_type: str, filename: str) -> None:
     # Content-Disposition here is what makes a download straight from the
     # MinIO console (or any S3 client) come out named "report.pdf" instead
@@ -39,7 +50,7 @@ def put_object(object_key: str, content: bytes, content_type: str, filename: str
         BytesIO(content),
         length=len(content),
         content_type=content_type or "application/octet-stream",
-        metadata={"Content-Disposition": f'inline; filename="{filename}"'},
+        metadata={"Content-Disposition": content_disposition(filename)},
     )
 
 
